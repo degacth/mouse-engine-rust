@@ -26,17 +26,18 @@ pub struct PointerMove {
 }
 
 /// Moves the pointer through the XTEST extension, which needs no root rights.
-pub struct Mover {
-    conn: RustConnection,
+pub struct Mover<'a> {
+    conn: &'a RustConnection,
     root: Window,
     width: i32,
     height: i32,
     direction: usize,
 }
 
-impl Mover {
-    pub fn connect() -> Result<Self, Box<dyn Error>> {
-        let (conn, screen) = x11rb::connect(None)?;
+impl<'a> Mover<'a> {
+    /// Borrows an existing connection so that the idle jiggle and the keyboard
+    /// driver can share one connection to the X server.
+    pub fn new(conn: &'a RustConnection, screen: usize) -> Result<Self, Box<dyn Error>> {
         conn.extension_information(xtest::X11_EXTENSION_NAME)?
             .ok_or("XTEST extension is not available on this display")?;
 
@@ -63,23 +64,41 @@ impl Mover {
         Ok((i32::from(reply.root_x), i32::from(reply.root_y)))
     }
 
-    /// Shifts the pointer one step along the current direction and advances
-    /// the walk to the next one.
-    pub fn jiggle(&mut self, step: i32) -> Result<PointerMove, Box<dyn Error>> {
+    /// Moves the pointer by the given vector, mirrored at the screen edges.
+    pub fn slide(&mut self, dx: i32, dy: i32, step: i32) -> Result<PointerMove, Box<dyn Error>> {
         let from = self.position()?;
-        let (dx, dy) = DIRECTIONS[self.direction];
-        self.direction = (self.direction + 1) % DIRECTIONS.len();
-
         let to = clamp_to_screen(from, (from.0 + dx * step, from.1 + dy * step), self.width, self.height);
         self.move_pointer(to)?;
 
         Ok(PointerMove { from, to })
     }
 
+    /// Shifts the pointer one step along the current direction and advances
+    /// the walk to the next one.
+    pub fn jiggle(&mut self, step: i32) -> Result<PointerMove, Box<dyn Error>> {
+        let (dx, dy) = DIRECTIONS[self.direction];
+        self.direction = (self.direction + 1) % DIRECTIONS.len();
+        self.slide(dx, dy, step)
+    }
+
+    /// Presses and releases the left mouse button at the current position.
+    pub fn click(&self) -> Result<(), Box<dyn Error>> {
+        self.button(xproto::BUTTON_PRESS_EVENT)?;
+        self.button(xproto::BUTTON_RELEASE_EVENT)
+    }
+
+    fn button(&self, event: u8) -> Result<(), Box<dyn Error>> {
+        // detail=1 → left button, deviceid=0 → master pointer. Coordinates are
+        // ignored for button events.
+        xtest::fake_input(self.conn, event, 1, x11rb::CURRENT_TIME, self.root, 0, 0, 0)?.check()?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
     fn move_pointer(&self, (x, y): (i32, i32)) -> Result<(), Box<dyn Error>> {
         // detail=0 → absolute coordinates, deviceid=0 → master pointer.
         xtest::fake_input(
-            &self.conn,
+            self.conn,
             xproto::MOTION_NOTIFY_EVENT,
             0,
             x11rb::CURRENT_TIME,
@@ -165,7 +184,7 @@ mod tests {
         println!("idle samples without input: {samples:?} ms");
         let before = *samples.last().unwrap();
 
-        Mover::connect().unwrap().jiggle(1).unwrap();
+        Mover::new(&conn, screen).unwrap().jiggle(1).unwrap();
         sleep(Duration::from_millis(100));
         let after = idle();
         println!("before={before} ms, after={after} ms");
